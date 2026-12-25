@@ -19,7 +19,7 @@ def clamp(x, x_bottom, x_top):
         return np.maximum(np.minimum(x, x_bottom), x_top)
     if x_bottom < x_top:
         return np.minimum(np.maximum(x, x_bottom), x_top)
-\
+
 
 def safe_shift(x, dx, x_bottom, x_top, periodic=False):
     """
@@ -71,6 +71,7 @@ def interp4d_point(xi, yi, zi, ti, fi, xo, yo, zo, to, xcyclic):
         x0 = x0 % nx
         x1 = (x0 + 1) % nx
     else:
+        x1 = x0 + 1
         if x0 < 0: x0 = 0
         if x0 > nx-1: x0 = nx-1
         if x1 < 0: x1 = 0

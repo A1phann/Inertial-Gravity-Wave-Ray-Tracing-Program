@@ -40,37 +40,12 @@ def core_diffun(freq_intrinsic, kx, ky, kz, ln_theta_xx, ln_theta_xy, ln_theta_x
     # K_2^2 and K_3^2
     kk_2 = kx**2 + ky**2
     kk_3 = kk_2  + kz**2
-    
-    # print('ln_theta_zz = ', ln_theta_zz.reshape(-1))
-    # print('u_x = ', u_x.reshape(-1))
-    # print('v_x = ', v_x.reshape(-1))
-    # print('rearth = ', rearth)
-    # print('kx = ', kx.reshape(-1))
-    # print('grav = ', grav)
-    # print('kk_2 = ', kk_2.reshape(-1))
-    # print('ln_theta_xz = ', ln_theta_xz.reshape(-1))
-    # print('kz = ', kz.reshape(-1))
-    # print('ln_theta_xx = ', ln_theta_xx.reshape(-1))
-    # print('ky = ', ky.reshape(-1))
-    # print('ln_theta_yx = ', ln_theta_yx.reshape(-1))
-    # print('freq_inrinsic = ', freq_intrinsic.reshape(-1))
-    # print('kk_3 = ', kk_3.reshape(-1))
 
     # calculate dkx/dt, dky/dt and dkz/dt
     dzwn = -(u_x + v_x) / rearth * kx - ( grav * kk_2 * ln_theta_xz - kz * grav * (kx * ln_theta_xx + ky * ln_theta_yx) / rearth ) / (2 * freq_intrinsic * kk_3)
     dmwn = -(u_y + v_y) / rearth * ky - ( grav * kk_2 * ln_theta_yz - kz * grav * (kx * ln_theta_xy + ky * ln_theta_yy) / rearth ) / (2 * freq_intrinsic * kk_3)
     dvwn = -(u_z + v_z) * kz - ( rearth * grav * kk_2 * ln_theta_zz - kz * grav * (kx * ln_theta_xz + ky * ln_theta_yz) ) / (2 * freq_intrinsic * kk_3)
     
-    # print('dzwn = ', dzwn.reshape(-1))
-    # print('dmwn = ', dmwn.reshape(-1))
-    # print('dvwn = ', dvwn.reshape(-1))
-    
-    # calculate domega/dt
-    # print('u_t = ', u_t.reshape(-1))
-    # print('v_t = ', v_t.reshape(-1))
-    # print('ln_theta_xt = ', ln_theta_xt.reshape(-1))
-    # print('ln_theta_yt = ', ln_theta_yt.reshape(-1))
-    # print('ln_theta_zt = ', ln_theta_zt.reshape(-1))
     dfreq = u_t + v_t + ( grav * kk_2 * ln_theta_zt - kz * grav * (kx * ln_theta_xt + ky * ln_theta_yt) / rearth ) / (2 * freq_intrinsic * kk_3)
     # 形成导数数组 (注意经度、纬度、波数等以地球半径归一化)
     dlon = ug / rearth / np.cos(lat)
@@ -85,7 +60,11 @@ def core_diffun(freq_intrinsic, kx, ky, kz, ln_theta_xx, ln_theta_xy, ln_theta_x
     dvg = vg
     dwg = wg
     
-    return dlon, dlat, dz, dkx, dky, dkz, dug, dvg, dwg, dfreq
+    # Paper Eq. (28): D_g Theta / Dt = -omega_hat, where omega_hat is
+    # the intrinsic (Doppler-shifted) angular frequency.
+    dphase = -freq_intrinsic
+
+    return dlon, dlat, dz, dkx, dky, dkz, dug, dvg, dwg, dphase, dfreq
 
 
 # sign1 = 'f8[:,:,:,:,:](f8[:,:,:,:,:],f8[:,:,:,:,:],f8[:,:,:,:,:],f8[:,:,:,:,:],f8[:,:,:,:,:],f8[:])'
@@ -96,27 +75,11 @@ def core_rk4_step(y, k1, k2, k3, k4, dt):
     ks = (dt / 6.0) * (k1 + 2 * k2 + 2 * k3 + k4)
     temp[0:6] = y[0:6] + ks[0:6]
     temp[6:9] = ks[6:9] / dt
-    temp[-1] = y[-1] + ks[-1]
+    # Phase (index 9) and ground-based angular frequency (index 10) are
+    # ordinary prognostic state variables and receive the full RK4 update.
+    temp[9:] = y[9:] + ks[9:]
     # print('temp.shape = ', temp.shape)
     return temp
-
-# @nb.jit('f8[:,:,:](f8[:,:,:],f8[:,:,:],f8[:,:,:],f8[:,:,:])', **nb_para_dic)
-@nb.jit(nopython=True, cache=False, fastmath=False)
-def cal_dis(lon_curr,lat_curr,lon_prev,lat_prev):
-
-    # 计算经纬度差值 (弧度)
-    dlon = lon_curr - lon_prev # 对应 Haversine 公式中的 (lambda2 - lambda1)
-    dlat = lat_curr - lat_prev # 对应 Haversine 公式中的 (phi2 - phi1)
-
-    # Haversine 公式计算步骤
-    # 计算 a
-    a = np.sin(dlat / 2.0)**2 + np.cos(lat_prev) * np.cos(lat_curr) * np.sin(dlon / 2.0)**2
-
-    # 计算 c (角距离)
-    # 使用 np.arctan2 比 np.arccos 在数值上更稳定，尤其当两点非常接近时
-    c = 2 * np.arctan2(np.sqrt(a), np.sqrt(1.0 - a))
-
-    return np.abs(c)
 
 # sign2 = 'Tuple((f8[:,:,:],f8[:,:,:],f8[:,:,:]))(f8[:,:,:],f8[:,:,:],f8[:,:,:],f8[:,:,:],f8[:,:,:],f8[:,:,:])'
 # @nb.jit([sign2], **nb_para_dic)
@@ -153,19 +116,22 @@ class WR:
       freq       - 初始波频率
       cal_dtype, read_dtype - 计算精度和读取精度
       cut_off - 防止速度过快进行的阶段处理
-      t_start - 积分的时间起点
+      tstart - 积分的时间起点
       inputfile - 输入的基本场文件，里面需要有温度（或位温）数据和速度数据
     """
     def __init__(self, Lx, Ly, lon_list, lat_list, p_list, dt, tstep=1. * hour, ttotal=20. * day,
                  freq=0, cal_dtype='float64', read_dtype='float32',
-                 cut_off=0.1, t_start=0, inputfile=None):
+                 cut_off=0.1, tstart=0, tstart_YYYYmmddHHMM=None, inputfile=None,
+                 lon_range=None, lat_range=None):
         # Initialize the basic background field
         self.all_dtype = cal_dtype
         if inputfile is None:
             raise ValueError('inputfile is need')
         else:
-            nx, ny, nz, nt = self.get_nxyzt(inputfile)
+            nx, ny, nz, nt = self.get_nxyzt(inputfile, lon_range=lon_range, lat_range=lat_range)
         self.bf = BF(nx, ny, nz, nt, dt, read_dtype=read_dtype, cal_dtype=cal_dtype)
+        self.lon_range = lon_range
+        self.lat_range = lat_range
 
         # 赋已给诸值
         nLx = len(Lx)
@@ -206,10 +172,12 @@ class WR:
         self.source_z = np.zeros(nsource, dtype=self.all_dtype)
         # 计算步数 nnt
         self.nnt = int(self.ttotal / self.tstep) + 1
-        self.t_start = t_start
+        self.tstart = tstart
+        self.tstart_YYYYmmddHHMM = tstart_YYYYmmddHHMM
         # 分配射线跟踪数组: 第三维大小为2，对应每初始波数可能存在的2条射线 (2个m根)
         shape = (self.nnt, 2, nsource, nLy, nLx)
         self.rfreq = np.full(shape, undef, dtype=self.all_dtype)
+        self.rphase = np.full(shape, undef, dtype=self.all_dtype)
         self.rlon = np.full(shape, undef, dtype=self.all_dtype)
         self.rlat = np.full(shape, undef, dtype=self.all_dtype)
         self.rz = np.full(shape, undef, dtype=self.all_dtype)
@@ -221,7 +189,7 @@ class WR:
         self.rwg = np.full(shape, undef, dtype=self.all_dtype)
         self.cut_off = cut_off  * self.tstep / 3600.
 
-    def get_nxyzt(self, inputfile):
+    def get_nxyzt(self, inputfile, lon_range=None, lat_range=None):
         '''
         通过读取nc文件确定网格数
         如果文件中存在lon和lat，使用它们的维度
@@ -231,12 +199,14 @@ class WR:
         ds = nc.Dataset(inputfile)
         
         if 'theta' in ds.variables:
-            temp = np.array(ds.variables['theta'][:], dtype=self.all_dtype)
+            temp_var = ds.variables['theta']
         elif 'T' in ds.variables:
-            temp = np.array(ds.variables['T'][:], dtype=self.all_dtype)
+            temp_var = ds.variables['T']
         elif 'air' in ds.variables:
-            temp = np.array(ds.variables['air'][:], dtype=self.all_dtype)
-        nt = temp.shape[0]
+            temp_var = ds.variables['air']
+        else:
+            raise ValueError('theta, T, or air variable is needed in inputfile')
+        nt = temp_var.shape[0]
         
         # 自动识别纬度、经度变量
         lat_candidates = ['lat', 'latitude', 'Lat', 'Latitude']
@@ -271,29 +241,46 @@ class WR:
             
         message = ''
         if (lat_data is None) or (lon_data is None):
-            nz, ny, nx = temp.shape[-3], temp.shape[-2], temp.shape[-1]
-            message = '!!!Attention: Using temp.shape[-2] and temp.shape[-1] as nlat and nlon!!!'
+            nz, ny, nx = temp_var.shape[-3], temp_var.shape[-2], temp_var.shape[-1]
+            message = '!!!Attention: Using temp.shape[-2] and temp.shape[-1] as nlat and nlon!!! lon_range/lat_range cannot reduce allocation without coordinate variables.!!!'
             print(message)
         else:
-            nz, ny, nx = p_data.shape[0], lat_data.shape[0], lon_data.shape[0]
+            lon_data = np.asarray(lon_data)
+            lat_data = np.asarray(lat_data)
+            if lon_range is not None:
+                lon0, lon1 = float(lon_range[0]), float(lon_range[1])
+                if lon0 > lon1:
+                    lon0, lon1 = lon1, lon0
+                if np.nanmin(lon_data) >= 0.0 and lon0 < 0.0:
+                    lon0 = lon0 % 360.0
+                    lon1 = lon1 % 360.0
+                lon_mask = (lon_data >= lon0) & (lon_data <= lon1)
+                nx = int(np.sum(lon_mask))
+            else:
+                nx = lon_data.shape[0]
+            if lat_range is not None:
+                lat0, lat1 = float(lat_range[0]), float(lat_range[1])
+                if lat0 > lat1:
+                    lat0, lat1 = lat1, lat0
+                lat_mask = (lat_data >= lat0) & (lat_data <= lat1)
+                ny = int(np.sum(lat_mask))
+            else:
+                ny = lat_data.shape[0]
+            if nx < 2 or ny < 2:
+                raise ValueError(f'Not enough horizontal grid points after regional subset: nx={nx}, ny={ny}.')
+            nz = p_data.shape[0]
         ds.close()
         return nx, ny, nz, nt
     
-    def read_bffile(self, bffile):
-        """从bffile读取bf模块的变量"""
-        ds = Dataset(bffile, 'r')
-        self.bf.lon = ds.variables['lon'][:]
-        self.bf.lat = ds.variables['lat'][:]
-        self.bf.p = ds.variables['level'][:]
-        self.bf.z = -H0 * np.log(self.bf.p/p0)
-        self.bf.t = ds.variables['t'][:]
-        self.bf.fields = ds.variables['fields'][:]
-        ds.close()
         
     def check_time_broad(self):
         """检查积分时间是否越界"""
-        end_integration_time = self.t_start + self.ttotal
+        end_integration_time = self.tstart + self.ttotal
         end_time = self.bf.nt * self.bf.dt
+        
+        if self.tstart < self.bf.dt:
+            sys.exit("ERROR: The start time of integration is less than time interval! Please check")
+            
         if end_integration_time > end_time:
             sys.exit('ERROR: The end time of integration is greater than input data time! Please check')
                 
@@ -403,7 +390,7 @@ class WR:
         lon0 = self.source_lon[:]
         lat0 = self.source_lat[:]
         z0 = self.source_z[:]
-        t0 = self.t_start
+        t0 = self.tstart
         res = self.bf.cal_bf_point_initial(lon0, lat0, z0, t0)
         (ln_theta_x, ln_theta_y, ln_theta_z, u, v, f) = res
         # 设置局地 k (zwn) 初值
@@ -416,22 +403,16 @@ class WR:
                 
                 # 计算垂向波数
                 freq_intrinsic = self.freq - u * kx / rearth - v * ky / rearth
-                # print('freq = ', self.freq)
-                # print('u = ', u)
-                # print('kx = ', kx)
-                # print('v = ', v)
-                # print('ky = ', ky)
-                # print('freq_intrinsic = ', freq_intrinsic)
-                # print('f = ', f)
-                # print('ln_theta_x = ', ln_theta_x)
-                # print('ln_theta_y = ', ln_theta_y)
-                # print('ln_theta_z = ', ln_theta_z)
                 m_list, rootnum = cal_kz(ln_theta_x, ln_theta_y, ln_theta_z, f, freq_intrinsic, kx, ky)
                 m_val = np.transpose(m_list, (1, 0))
                 # print('m_val = ', m_val)
                 self.rvwn[idx0, :, :, il, ik] = m_val
                 #设置初始频率
                 self.rfreq[idx0, :, :, il, ik] = self.freq
+                # A common reference phase is used for every valid ray root.
+                # Invalid roots remain NaN from allocation.
+                self.rphase[idx0, :, :, il, ik] = np.where(
+                    np.isfinite(m_val), 0.0, undef)
                 # 计算初始群速度并存储
                 freq = self.freq
                 ug0, vg0, wg0 = self.cal_group_velocity(u, v, ln_theta_x, ln_theta_y, ln_theta_z, f, freq, kx, ky, m_list)
@@ -442,11 +423,12 @@ class WR:
     def diffun(self, y, t):
         """
         计算状态变量 y 的导数 dy/dt，用于 Runge-Kutta 积分。
-        y 为长度10的数组: [lon, lat, z*, kx, ky, kz, ug, vg, wg, freq]
+        y 为长度11的数组: [lon, lat, z*, kx, ky, kz, ug, vg, wg, phase, freq]
         返回相同长度的导数组 dk (或在不继续积分时返回 error_num = 1)。
         """
         # print('y = ', y)
-        lon, lat, z, kx, ky, kz, freq = y[0], y[1], y[2], y[3], y[4], y[5], y[-1]
+        lon, lat, z, kx, ky, kz, phase, freq = (
+            y[0], y[1], y[2], y[3], y[4], y[5], y[9], y[10])
         error_num = 0
         # print('z = ',z)
         if (abs(lat) >= 0.5 * pi).all():
@@ -496,6 +478,17 @@ class WR:
                                 v_z.reshape(lon.shape),
                                 u_t.reshape(lon.shape),
                                 v_t.reshape(lon.shape))
+        
+        # 区域积分中，只要射线越出 BF 网格，插值会返回 NaN；
+        # 对应射线在后续输出中保持 NaN，相当于直接截断。
+        out_of_bf = ~np.isfinite(ln_theta_x)
+        if out_of_bf.all():
+            error_num = 1
+        kx[out_of_bf] = np.nan
+        ky[out_of_bf] = np.nan
+        kz[out_of_bf] = np.nan
+        freq[out_of_bf] = np.nan
+        phase[out_of_bf] = np.nan
                                 
         # 如果 kz 过小，停止积分
         if (abs(kz) <= 1000.0).all():
@@ -509,6 +502,7 @@ class WR:
         ln_theta_z[nans_indices] = np.nan
         f[nans_indices] = np.nan
         freq[nans_indices] = np.nan
+        phase[nans_indices] = np.nan
         ln_theta_xx[nans_indices] = np.nan
         ln_theta_xy[nans_indices] = np.nan
         ln_theta_xz[nans_indices] = np.nan
@@ -546,7 +540,7 @@ class WR:
         # print('vg = ', vg)
         # print('wg = ', wg)
         
-        dlon, dlat, dz, dkx, dky, dkz, dug, dvg, dwg, dfreq = core_diffun(freq_intrinsic, kx, ky, kz, ln_theta_xx, ln_theta_xy, ln_theta_xz, ln_theta_xt, 
+        dlon, dlat, dz, dkx, dky, dkz, dug, dvg, dwg, dphase, dfreq = core_diffun(freq_intrinsic, kx, ky, kz, ln_theta_xx, ln_theta_xy, ln_theta_xz, ln_theta_xt, 
                         ln_theta_yx, ln_theta_yy, ln_theta_yz, ln_theta_yt, ln_theta_zz, ln_theta_zt,
                         u_x, v_x, u_y, v_y, u_z, v_z, u_t, v_t, ug, vg, wg, lat)
         
@@ -567,7 +561,8 @@ class WR:
         # print('dky = ', dkx.reshape(-1))
         # print('dkz = ', dkx.reshape(-1))
         # print(' ')
-        return np.array([dlon, dlat, dz, dkx, dky, dkz, dug, dvg, dwg, dfreq], dtype=self.all_dtype), error_num
+        return np.array([dlon, dlat, dz, dkx, dky, dkz, dug, dvg, dwg,
+                         dphase, dfreq], dtype=self.all_dtype), error_num
 
     def rk4_step(self, y, t):
         """对状态变量 y 执行单步四阶Runge-Kutta积分，返回积分后的新output状态。"""
@@ -612,12 +607,13 @@ class WR:
             self.rug[0, :, :, :, :],
             self.rvg[0, :, :, :, :],
             self.rwg[0, :, :, :, :],
+            self.rphase[0, :, :, :, :],
             self.rfreq[0, :, :, :, :],
         ], dtype=self.all_dtype)
 
         print('Starting ray tracing integration...')
         for it in range(self.nnt - 1):
-            t = it * self.tstep + self.t_start
+            t = it * self.tstep + self.tstart
             progress_bar(it, self.nnt, bar_length=50)
             # print('rk4 runing')
             result, err = self.rk4_step(y, t)
@@ -625,13 +621,16 @@ class WR:
                 break
             lon_new, lat_new, z_new = result[0], result[1], result[2]
             kx_new, ky_new, kz_new = result[3], result[4], result[5]
-            freq_new = result[-1]
+            phase_new, freq_new = result[9], result[10]
             
             # print('lon_new = ',lon_new.reshape(-1))
             # print('lat_new = ',lat_new.reshape(-1))
             # print('z_new = ',z_new.reshape(-1))
 
-            nan_indices = np.where(np.abs(lat_new) >= 0.5 * pi)
+            nan_indices = np.where((np.abs(lat_new) >= 0.5 * pi) |
+                                   (~np.isfinite(lon_new)) |
+                                   (~np.isfinite(lat_new)) |
+                                   (~np.isfinite(z_new)))
             lon_new[nan_indices] = np.nan
             lat_new[nan_indices] = np.nan
             z_new[nan_indices] = np.nan
@@ -639,16 +638,8 @@ class WR:
             ky_new[nan_indices] = np.nan
             kz_new[nan_indices] = np.nan
             freq_new[nan_indices] = np.nan
+            phase_new[nan_indices] = np.nan
             
-            # ddis = cal_dis(lon_new,lat_new,self.rlon[it],self.rlat[it])
-            # nan_indices = np.where(np.abs(ddis) >= self.cut_off)
-            # lon_new[nan_indices] = np.nan
-            # lat_new[nan_indices] = np.nan
-            # z_new[nan_indices] = np.nan
-            # kx_new[nan_indices] = np.nan
-            # ky_new[nan_indices] = np.nan
-            # kz_new[nan_indices] = np.nan
-            # freq_new[nan_indices] = np.nan
             
             if (np.isnan(lon_new)).all() or (np.abs(lat_new) > 0.5 * pi).all():
                 break
@@ -665,6 +656,16 @@ class WR:
                                                              ln_theta_y.reshape(lon_new.shape),
                                                              ln_theta_z.reshape(lon_new.shape),
                                                              f.reshape(lon_new.shape))
+            out_of_bf = ~np.isfinite(ln_theta_x)
+            lon_new[out_of_bf] = np.nan
+            lat_new[out_of_bf] = np.nan
+            z_new[out_of_bf] = np.nan
+            kx_new[out_of_bf] = np.nan
+            ky_new[out_of_bf] = np.nan
+            kz_new[out_of_bf] = np.nan
+            freq_new[out_of_bf] = np.nan
+            phase_new[out_of_bf] = np.nan
+
             freq_intrinsic = freq_new - u * kx_new / rearth - v * ky_new / rearth
             
             # 计算群速度
@@ -681,6 +682,7 @@ class WR:
             self.rvg[it + 1, :, :, :, :] = vg_new
             self.rwg[it + 1, :, :, :, :] = wg_new
             self.rfreq[it + 1, :, :, :, :] = freq_new
+            self.rphase[it + 1, :, :, :, :] = phase_new
             
             y = np.array([
                 self.rlon[it + 1, :, :, :, :],
@@ -692,6 +694,7 @@ class WR:
                 self.rug[it + 1, :, :, :, :],
                 self.rvg[it + 1, :, :, :, :],
                 self.rwg[it + 1, :, :, :, :],
+                self.rphase[it + 1, :, :, :, :],
                 self.rfreq[it + 1, :, :, :, :]
             ], dtype=self.all_dtype)
 
@@ -708,9 +711,13 @@ class WR:
         global_attrs = {
             'Title': 'The Result of Inertial Gravity Wave Ray Tracing (IGWRT) Program',
             'Author': 'Dr. Candidate LIU Yifan, Prof. LI Jianping',
-            'Version': '2026-03-15 Ver.',
+            'Version': '2026-04-11 Ver.',
             'Institution': 'COAS/AFO/POL/DOMES/COCN, OUC, Qingdao, China',
             'History': f'Created on {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}',
+            'tstart': self.tstart_YYYYmmddHHMM,
+            'tstart_format': 'YYYYmmddHHMM',
+            'lon_range': str(self.lon_range),
+            'lat_range': str(self.lat_range),
         }
         
         for attr_name, attr_value in global_attrs.items():
@@ -730,6 +737,14 @@ class WR:
         ds.createVariable('root', 'i4', ('root',))[:] = np.array([0, 1])
         ds.createVariable('time', out_type, ('time',))[:] = np.arange(self.nnt) * self.tstep
         
+        # 定义起始积分时间变量和时间间隔变量
+        tstart_var = ds.createVariable('tstart', out_type)
+        tstart_var.assignValue(self.tstart)
+        tstart_var.units = 'seconds'
+        tstep_var = ds.createVariable('tstep', out_type)
+        tstep_var.assignValue(self.tstep)
+        tstep_var.units = 'seconds'
+
         # 定义输出变量
         rlon_var = ds.createVariable(
             'rlon', out_type, ('time', 'root', 'source', 'Ly','Lx'))
@@ -753,8 +768,11 @@ class WR:
             'rwg', out_type, ('time', 'root', 'source', 'Ly', 'Lx'))
         rfreq_var = ds.createVariable(
             'rfreq', out_type, ('time', 'root', 'source', 'Ly', 'Lx'))
+        phase_var = ds.createVariable(
+            'phase', out_type, ('time', 'root', 'source', 'Ly', 'Lx'))
         rpreiod_var = ds.createVariable(
             'rpreiod', out_type, ('time', 'root', 'source', 'Ly', 'Lx'))
+        
         # 写入数据（经纬度转换为度）
         rlon_var[:] = self.rlon * rad2deg
         rlat_var[:] = self.rlat * rad2deg
@@ -767,6 +785,7 @@ class WR:
         rvg_var[:] = self.rvg
         rwg_var[:] = self.rwg
         rfreq_var[:] = self.rfreq
+        phase_var[:] = self.rphase
         rpreiod_var[:] = 2*np.pi / self.rfreq/ 86400
         # 可选：添加属性说明单位
         rlon_var.units = 'degrees'
@@ -779,58 +798,12 @@ class WR:
         rvg_var.units = 'm s**-1'
         rwg_var.units = 'm s**-1'
         rfreq_var.units = 's**-1'
+        phase_var.units = 'rad'
+        phase_var.long_name = 'wave phase Theta along the ray'
+        phase_var.standard_name = 'wave_phase'
+        phase_var.initial_phase = 'Theta0 = 0 rad for every valid ray root'
+        phase_var.evolution_equation = 'D_g Theta / Dt = -omega_hat'
         rpreiod_var.units = 'days'
         
         ds.close()
         print(f'\nResult wrfile was written successfully: {wrfile}')
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

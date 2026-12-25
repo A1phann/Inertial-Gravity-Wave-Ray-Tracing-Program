@@ -12,14 +12,67 @@ Occam's Razor: Entities should not be multiplied unnecessarily
 Numquam ponenda est pluralitas sine necessitate
 '''
 
-# nb_para_dic = {
-#     'nopython': True,
-#     # 'fastmath':True,
-#     'cache': True,
-# }
 
 
-# @nb.jit(['c16[:](c16[:])'], **nb_para_dic)  # ,'c8[:](c8[:])'
+
+def _get_range_slice(coord_deg, value_range, coord_name):
+    """
+    Return a contiguous slice for coord_deg inside value_range.
+    value_range uses degrees. For longitude, the range is converted to the
+    same convention as the input coordinate when needed.
+    """
+    coord_deg = np.asarray(coord_deg, dtype=np.float64)
+    if value_range is None:
+        return slice(None), coord_deg
+
+    v0, v1 = float(value_range[0]), float(value_range[1])
+    if v0 > v1:
+        v0, v1 = v1, v0
+
+    if coord_name == 'lon':
+        # Match common 0-360 grids when the user gives negative longitudes.
+        if np.nanmin(coord_deg) >= 0.0 and v0 < 0.0:
+            v0 = v0 % 360.0
+            v1 = v1 % 360.0
+        if v0 > v1:
+            raise ValueError('lon_range crossing 0/360 is not supported by this regional reader. Please split the run or use a non-crossing range.')
+
+    mask = (coord_deg >= v0) & (coord_deg <= v1)
+    idx = np.where(mask)[0]
+    if idx.size < 2:
+        raise ValueError(f'Not enough {coord_name} grid points inside {coord_name}_range={value_range}.')
+
+    # The selected range must be contiguous for efficient NetCDF slicing.
+    if np.any(np.diff(idx) != 1):
+        raise ValueError(f'{coord_name}_range={value_range} does not map to a contiguous coordinate slice.')
+
+    sl = slice(int(idx[0]), int(idx[-1]) + 1)
+    return sl, coord_deg[sl]
+
+
+def _slice_4d_variable(var, lon_slice, lat_slice):
+    """Read only selected lon/lat from a 4-D variable and return raw array."""
+    dims = [d.lower() for d in getattr(var, 'dimensions', ())]
+    if len(dims) != 4:
+        data = var[:]
+        return data
+
+    indexer = []
+    for i, dim in enumerate(dims):
+        if dim in ('lon', 'longitude', 'x'):
+            indexer.append(lon_slice)
+        elif dim in ('lat', 'latitude', 'y'):
+            indexer.append(lat_slice)
+        else:
+            indexer.append(slice(None))
+
+    # Fallback for variables without standard dimension names: assume (time, level, lat, lon).
+    if all(isinstance(v, slice) and v == slice(None) for v in indexer):
+        indexer = [slice(None), slice(None), lat_slice, lon_slice]
+
+    return var[tuple(indexer)]
+
+
 @nb.jit(nopython=True, cache=False, fastmath=False)
 def roots_numba(p):
     return np.roots(p)
@@ -95,7 +148,7 @@ class BF:
         
         return theta
 
-    def read_uv(self, ds):
+    def read_uv(self, ds, lon_slice=slice(None), lat_slice=slice(None)):
         
         u_candidates = ['u', 'uwnd', 'u-wind', 'U']
         v_candidates = ['v', 'vwnd', 'v-wind', 'V']
@@ -104,7 +157,7 @@ class BF:
         for name in u_candidates:
             if name in ds.variables:
                 u_data = np.array(
-                    ds.variables[name][:],
+                    _slice_4d_variable(ds.variables[name], lon_slice, lat_slice),
                     dtype=self.all_dtype)
                 u_data = np.transpose(u_data)
                 break
@@ -112,14 +165,14 @@ class BF:
         for name in v_candidates:
             if name in ds.variables:
                 v_data = np.array(
-                    ds.variables[name][:],
+                    _slice_4d_variable(ds.variables[name], lon_slice, lat_slice),
                     dtype=self.all_dtype)
                 v_data = np.transpose(v_data)
                 break
 
         return u_data, v_data
     
-    def loadbf_ncfile(self, ncfile):
+    def loadbf_ncfile(self, ncfile, lon_range=None, lat_range=None):
         '''
         如果文件中存在lon和lat, 使用它们做为坐标
         如果不存在lon或lat, 使用维度来构建, 默认-1维为lon, -2维为lat, 并给出warning
@@ -137,24 +190,30 @@ class BF:
         lat_data = None
         lon_data = None
         p_data = None
+        lat_slice = slice(None)
+        lon_slice = slice(None)
         
 
         for name in lat_candidates:
             if name in ds.variables:
-                lat_data = np.array(
+                lat_raw = np.array(
                     ds.variables[name][:],
                     dtype=self.all_dtype)
-                lat_data = lat_data * pi / 180
-                self.lat[:] = lat_data.astype(self.all_dtype_)  # 转为弧度
+                lat_slice, lat_sel = _get_range_slice(lat_raw, lat_range, 'lat')
+                lat_data = lat_sel * pi / 180
+                self.lat = lat_data.astype(self.all_dtype_)  # 转为弧度
+                self.ny = len(self.lat)
                 break
             
         for name in lon_candidates:
             if name in ds.variables:
-                lon_data = np.array(
+                lon_raw = np.array(
                     ds.variables[name][:],
                     dtype=self.all_dtype)
-                lon_data = lon_data * pi / 180
-                self.lon[:] = lon_data.astype(self.all_dtype_)
+                lon_slice, lon_sel = _get_range_slice(lon_raw, lon_range, 'lon')
+                lon_data = lon_sel * pi / 180
+                self.lon = lon_data.astype(self.all_dtype_)
+                self.nx = len(self.lon)
                 break
             
         for name in p_candidates:
@@ -188,27 +247,26 @@ class BF:
         # 构造积分时间数组
         self.t =  np.arange(self.nt) * self.dt
                 
-        ds = nc.Dataset(ncfile)
         # 注意: 由于Python读取数组相对于原数组是反的, 所以需要转置
         if 'theta' in ds.variables:
-            temp_theta = np.array(ds.variables['theta'][:], dtype=self.all_dtype)
+            temp_theta = np.array(_slice_4d_variable(ds.variables['theta'], lon_slice, lat_slice), dtype=self.all_dtype)
             temp_theta = np.transpose(temp_theta)
             temp_theta = temp_theta[:, :, sort_idz, :]
-            u_data, v_data = self.read_uv(ds)
+            u_data, v_data = self.read_uv(ds, lon_slice, lat_slice)
             
         elif 'T' in ds.variables:
-            temp_T = np.array(ds.variables['T'][:], dtype=self.all_dtype)
+            temp_T = np.array(_slice_4d_variable(ds.variables['T'], lon_slice, lat_slice), dtype=self.all_dtype)
             temp_T = np.transpose(temp_T)
             temp_T = temp_T[:, :, sort_idz, :]
             temp_theta = self.cal_theta(temp_T, p_data)
-            u_data, v_data = self.read_uv(ds)
+            u_data, v_data = self.read_uv(ds, lon_slice, lat_slice)
                 
         elif 'air' in ds.variables:
-            temp_T = np.array(ds.variables['air'][:], dtype=self.all_dtype)
+            temp_T = np.array(_slice_4d_variable(ds.variables['air'], lon_slice, lat_slice), dtype=self.all_dtype)
             temp_T = np.transpose(temp_T)
             temp_T = temp_T[:, :, sort_idz, :]
             temp_theta = self.cal_theta(temp_T, p_data)
-            u_data, v_data = self.read_uv(ds)
+            u_data, v_data = self.read_uv(ds, lon_slice, lat_slice)
             
         self.theta = temp_theta
                 
@@ -239,26 +297,33 @@ class BF:
         在时空 (lon, lat, z, t) 上插值计算背景场及其导数, 并转换到局地直角坐标系下。
         返回在该点的一系列物理量。
         """
-        lon = lon % (2*np.pi)
+        lon = np.asarray(lon, dtype=self.all_dtype_).copy()
+        lat = np.asarray(lat, dtype=self.all_dtype_).copy()
+        if self.xcyclic:
+            lon = lon % (2*np.pi)
 
+        xo = lon.copy()
+        yo = lat.copy()
         notin_range_indices = np.where(np.abs(lat) > 0.5 * pi)[0]
-        xo = lon  # np.array([lon])
         xo[notin_range_indices] = np.nan
-        yo = lat  # np.array([lat])
         yo[notin_range_indices] = np.nan
+        if not self.xcyclic:
+            notin_lon_indices = np.where((lon < np.nanmin(self.lon)) | (lon > np.nanmax(self.lon)))[0]
+            xo[notin_lon_indices] = np.nan
+            yo[notin_lon_indices] = np.nan
         
         # print(self.lat)
         lnres = interp4d_grad2(
             self.lon, self.lat, self.z, self.t, self.ln_theta,
-            lon, lat, z, t, self.xcyclic)
+            xo, yo, z, t, self.xcyclic)
         
         ures = interp4d_grad(
             self.lon, self.lat, self.z, self.t, self.u,
-            lon, lat, z, t, self.xcyclic)
+            xo, yo, z, t, self.xcyclic)
 
         vres = interp4d_grad(
             self.lon, self.lat, self.z, self.t, self.v,
-            lon, lat, z, t, self.xcyclic)
+            xo, yo, z, t, self.xcyclic)
 
         (ln_theta,ln_theta_x,ln_theta_y,ln_theta_z,ln_theta_t,
         ln_theta_xx,ln_theta_xy,ln_theta_xz,ln_theta_xt,
@@ -311,20 +376,32 @@ class BF:
         ], dtype=self.all_dtype_)
         
     def cal_bf_point_initial(self, lon, lat, z, t):
-        lon = lon % (2*np.pi)
+        lon = np.asarray(lon, dtype=self.all_dtype_).copy()
+        lat = np.asarray(lat, dtype=self.all_dtype_).copy()
+        if self.xcyclic:
+            lon = lon % (2*np.pi)
+        xo = lon.copy()
+        yo = lat.copy()
+        notin_range_indices = np.where(np.abs(lat) > 0.5 * pi)[0]
+        xo[notin_range_indices] = np.nan
+        yo[notin_range_indices] = np.nan
+        if not self.xcyclic:
+            notin_lon_indices = np.where((lon < np.nanmin(self.lon)) | (lon > np.nanmax(self.lon)))[0]
+            xo[notin_lon_indices] = np.nan
+            yo[notin_lon_indices] = np.nan
         lnres = interp4d_grad(
             self.lon, self.lat, self.z, self.t, self.ln_theta,
-            lon, lat, z, t, self.xcyclic)
+            xo, yo, z, t, self.xcyclic)
 
         (ln_theta, ln_theta_x, ln_theta_y, ln_theta_z, ln_theta_t) = lnres
 
         u = interp4d_value(
             self.lon, self.lat, self.z, self.t, self.u,
-            lon, lat, z, t, self.xcyclic)
+            xo, yo, z, t, self.xcyclic)
         
         v = interp4d_value(
             self.lon, self.lat, self.z, self.t, self.v,
-            lon, lat, z, t, self.xcyclic)
+            xo, yo, z, t, self.xcyclic)
 
         cos_phi = np.cos(lat)
         sin_phi = np.sin(lat)
